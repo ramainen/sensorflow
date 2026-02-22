@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	midi "gitlab.com/gomidi/midi/v2"
 	_ "gitlab.com/gomidi/midi/v2/drivers/rtmididrv"
@@ -28,7 +29,7 @@ const (
 	cellSize     = 72 // размер квадрата
 	cellPad      = 8  // отступ между квадратами
 	marginLeft   = 30
-	marginTop    = 50
+	marginTop    = 96 // увеличен для панели Serial Stats
 	screenWidth  = gridSize*(cellSize+cellPad) + marginLeft*2
 	screenHeight = gridSize*(cellSize+cellPad) + marginTop + 40
 
@@ -47,6 +48,10 @@ const midiNoteThreshold = 0.03
 // Базовая нота для кнопки 0 (C2 = MIDI 36, как на Ableton Push/Launchpad)
 const midiBaseNote = 36
 
+// Максимальная пропускная способность канала в байтах/сек
+// 921600 baud / 10 бит на байт (1 старт + 8 данных + 1 стоп) = 92 160 байт/сек
+const serialCapacityBps = float64(baudRate) / 10.0
+
 var (
 	buttonValues  [numButtons]float64 // 0.0–1.0 (нормализованное, плавное)
 	peakValues    [numButtons]float64 // пиковые значения для falling peak indicator
@@ -60,6 +65,21 @@ var (
 	midiMu   sync.Mutex                   // защита midiSend
 
 	fontFaceSmall *text.GoTextFace
+
+	// --- Атомарные счётчики Serial (накопленные с последнего сброса) ---
+	atomicBytes  atomic.Int64 // входящих байт
+	atomicLines  atomic.Int64 // строк/пакетов
+	atomicEvents atomic.Int64 // событий кнопок
+
+	// --- Текущие рассчитанные метрики (обновляются раз в секунду) ---
+	statsMu           sync.Mutex
+	statsBytesPerSec  float64
+	statsLinesPerSec  float64
+	statsEventsPerSec float64
+	statsAvgPerLine   float64
+	statsLoadPct      float64
+	statsPeakLoadPct  float64
+	statsTickAcc      int // счётчик тиков для сброса раз в секунду (~60)
 )
 
 // Инициализация MIDI — ищем loopMIDI порт, при отсутствии берём первый доступный
@@ -227,9 +247,154 @@ func drawButton(screen *ebiten.Image, col, row int, value, peak float64) {
 	}
 }
 
+// drawSerialStats рисует панель мониторинга Serial в верхней части экрана
+func drawSerialStats(screen *ebiten.Image) {
+	statsMu.Lock()
+	bps := statsBytesPerSec
+	lps := statsLinesPerSec
+	eps := statsEventsPerSec
+	avg := statsAvgPerLine
+	load := statsLoadPct
+	peak := statsPeakLoadPct
+	statsMu.Unlock()
+
+	panelX := float32(marginLeft)
+	panelY := float32(8)
+	panelW := float32(screenWidth - marginLeft*2)
+	panelH := float32(83)
+
+	// Фон панели
+	bgPanel := color.RGBA{14, 14, 26, 255}
+	borderCol := color.RGBA{50, 55, 90, 255}
+	vector.DrawFilledRect(screen, panelX, panelY, panelW, panelH, bgPanel, true)
+	vector.StrokeRect(screen, panelX, panelY, panelW, panelH, 1, borderCol, true)
+
+	if fontFaceSmall == nil {
+		return
+	}
+
+	// ── Строка 1: заголовок + скорость + load
+	titleStr := fmt.Sprintf("Serial Monitor  %s  %d baud", comPort, baudRate)
+	drawText(screen, titleStr, float64(panelX)+8, float64(panelY)+5, color.RGBA{120, 130, 170, 255})
+
+	bpsStr := fmt.Sprintf("%.0f B/s  /  cap %.0f B/s", bps, serialCapacityBps)
+	drawText(screen, bpsStr, float64(panelX)+float64(panelW)/2, float64(panelY)+5, color.RGBA{170, 180, 220, 255})
+
+	// ── Строка 2: прогресс-бар загрузки
+	barX := panelX + 8
+	barY := panelY + 20
+	barW := panelW - 16
+	barH := float32(14)
+
+	// Фон бара
+	vector.DrawFilledRect(screen, barX, barY, barW, barH, color.RGBA{30, 30, 50, 255}, true)
+
+	// Заполнение бара
+	fillW := barW * float32(math.Min(1.0, load/100.0))
+	barColor := loadColor(load)
+	if fillW > 0 {
+		vector.DrawFilledRect(screen, barX, barY, fillW, barH, barColor, true)
+	}
+
+	// Пиковая метка на баре
+	if peak > 0 {
+		peakX := barX + barW*float32(math.Min(1.0, peak/100.0))
+		vector.DrawFilledRect(screen, peakX-1, barY, 2, barH, color.RGBA{255, 255, 100, 220}, true)
+	}
+
+	// Рамка бара
+	vector.StrokeRect(screen, barX, barY, barW, barH, 1, color.RGBA{60, 65, 100, 255}, true)
+
+	// Текст поверх бара
+	barLabelLoad := fmt.Sprintf("%.1f%%", load)
+	barLabelPeak := fmt.Sprintf("peak %.1f%%", peak)
+	barLabelFull := fmt.Sprintf("%s  |  %s", barLabelLoad, barLabelPeak)
+	drawText(screen, barLabelFull, float64(barX)+4, float64(barY)+1, color.RGBA{230, 235, 255, 240})
+
+	// ── Строка 3: Lines/s, Events/s, Avg
+	row3Y := float64(panelY) + 40
+	lpsStr := fmt.Sprintf("Lines/s: %.0f", lps)
+	epsStr := fmt.Sprintf("Events/s: %.0f", eps)
+	avgStr := fmt.Sprintf("Avg evts/line: %.1f", avg)
+	drawText(screen, lpsStr, float64(panelX)+8, row3Y, color.RGBA{160, 200, 160, 255})
+	drawText(screen, epsStr, float64(panelX)+150, row3Y, color.RGBA{160, 200, 160, 255})
+	drawText(screen, avgStr, float64(panelX)+310, row3Y, color.RGBA{160, 200, 160, 255})
+
+	// ── Строка 4: справочные проценты для аккордов
+	row4Y := float64(panelY) + 56
+
+	// Расчёт: строка "B 1:31:16383\n" ≈ "B " + N×"1:31:16383 " + "\n"
+	// Одно событие: "1:31:16383 " = 11 символов, 2 символа "B ", 1 символ "\n" = 3 + N×11
+	// При 60 fps:
+	calc1btn := (3 + 1*11) * 60
+	calc8btn := (3 + 8*11) * 60
+	calc64btn := (3 + 64*11) * 60
+	pct1 := float64(calc1btn) / serialCapacityBps * 100
+	pct8 := float64(calc8btn) / serialCapacityBps * 100
+	pct64 := float64(calc64btn) / serialCapacityBps * 100
+
+	refStr := fmt.Sprintf("@ 60fps:  1btn=%.1f%%  8btn=%.1f%%  64btn=%.1f%%  (theoretical)", pct1, pct8, pct64)
+	drawText(screen, refStr, float64(panelX)+8, row4Y, color.RGBA{100, 110, 150, 255})
+}
+
+// loadColor возвращает цвет прогресс-бара: зелёный → жёлтый → красный
+func loadColor(pct float64) color.RGBA {
+	if pct <= 0 {
+		return color.RGBA{30, 100, 50, 255}
+	}
+	green := color.RGBA{40, 180, 80, 255}
+	yellow := color.RGBA{220, 200, 40, 255}
+	red := color.RGBA{220, 60, 50, 255}
+	if pct <= 50 {
+		return lerpColor(green, yellow, pct/50.0)
+	}
+	return lerpColor(yellow, red, (pct-50)/50.0)
+}
+
+// drawText рисует строку текста маленьким шрифтом
+func drawText(screen *ebiten.Image, str string, x, y float64, clr color.RGBA) {
+	if fontFaceSmall == nil {
+		return
+	}
+	op := &text.DrawOptions{}
+	op.GeoM.Translate(x, y)
+	op.ColorScale.ScaleWithColor(clr)
+	text.Draw(screen, str, fontFaceSmall, op)
+}
+
 type Game struct{}
 
 func (g *Game) Update() error {
+	// Обновляем статистику раз в секунду (~60 тиков)
+	statsTickAcc++
+	if statsTickAcc >= 60 {
+		statsTickAcc = 0
+
+		b := atomicBytes.Swap(0)
+		l := atomicLines.Swap(0)
+		e := atomicEvents.Swap(0)
+
+		bps := float64(b)
+		lps := float64(l)
+		eps := float64(e)
+		var avg float64
+		if l > 0 {
+			avg = float64(e) / float64(l)
+		}
+		load := bps / serialCapacityBps * 100.0
+
+		statsMu.Lock()
+		statsBytesPerSec = bps
+		statsLinesPerSec = lps
+		statsEventsPerSec = eps
+		statsAvgPerLine = avg
+		statsLoadPct = load
+		if load > statsPeakLoadPct {
+			statsPeakLoadPct = load
+		}
+		statsMu.Unlock()
+	}
+
 	// Обновляем пики и MIDI события
 	valueMutex.Lock()
 
@@ -304,13 +469,8 @@ func (g *Game) Draw(screen *ebiten.Image) {
 	// Фон
 	screen.Fill(color.RGBA{18, 18, 30, 255})
 
-	// Заголовок
-	if fontFaceSmall != nil {
-		op := &text.DrawOptions{}
-		op.GeoM.Translate(float64(marginLeft), 20)
-		op.ColorScale.ScaleWithColor(color.RGBA{180, 200, 255, 255})
-		text.Draw(screen, "SensorFlow — 64 Button Pad (Hall Matrix, CC14 pressure)", fontFaceSmall, op)
-	}
+	// Панель Serial Stats вместо заголовка
+	drawSerialStats(screen)
 
 	// Рисуем 8x8 сетку кнопок
 	for row := 0; row < gridSize; row++ {
@@ -342,8 +502,11 @@ func readSerialData() {
 
 	scanner := bufio.NewScanner(port)
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		parseBatchLine(line)
+		line := scanner.Text()
+		// Считаем байты: длина строки + 1 байт на '\n'
+		atomicBytes.Add(int64(len(line) + 1))
+		atomicLines.Add(1)
+		parseBatchLine(strings.TrimSpace(line))
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -371,6 +534,8 @@ func parseBatchLine(line string) {
 	valueMutex.Lock()
 	defer valueMutex.Unlock()
 
+	var evtCount int64
+
 	for _, evt := range events {
 		fields := strings.Split(evt, ":")
 		if len(fields) != 3 {
@@ -396,6 +561,11 @@ func parseBatchLine(line string) {
 
 		state := pipelines[globalIndex].Process(val)
 		buttonValues[globalIndex] = state.Value
+		evtCount++
+	}
+
+	if evtCount > 0 {
+		atomicEvents.Add(evtCount)
 	}
 }
 
