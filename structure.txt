@@ -1,0 +1,13 @@
+sensorflow/
+├── go.mod                # Определение модуля
+├── README.md             # Тот самый файл с описанием API
+├── sensorflow.go         # ЯДРО: Определение State, Pipeline и интерфейса Block
+├── sensorflow_test.go    # ЯДРО: Определение State, Pipeline и интерфейса Block
+├── blocks/               # ПАКЕТ BLOCKS: Все строительные блоки
+│   ├── transform.go      # Математика: Clamp, Normalize, DeadZone
+│   ├── filters.go        # Стабилизация: Hysteresis, SlidingWindow
+│   ├── curves.go         # Кривые: Linear, Exponential, EaseIn/Out
+│   └── kinematics.go     # Логика: Velocity, Schmitt Trigger
+└── cmd/                  # ИСПОЛНЯЕМЫЕ ФАЙЛЫ (Примеры)
+    └── example/
+        └── main.go       # Демо-приложение (симуляция клавиши)
