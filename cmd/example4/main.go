@@ -33,13 +33,13 @@ const (
 	screenWidth  = gridSize*(cellSize+cellPad) + marginLeft*2
 	screenHeight = gridSize*(cellSize+cellPad) + marginTop + 40
 
-	comPort  = "COM19"
+	comPort  = "COM20"
 	baudRate = 921600
 )
 
 const (
-	peakHoldTicks = 40      // задержка на вершине (~0.67 сек при 60fps) перед началом падения
-	peakGravity   = 0.00035 // ускорение падения (прибавляется к скорости каждый тик)
+	peakHoldTicks = 40        // задержка на вершине (~0.67 сек при 60fps) перед началом падения
+	peakGravity   = 0.0000035 // ускорение падения (прибавляется к скорости каждый тик)
 )
 
 // Порог нажатия для MIDI Note ON/OFF
@@ -52,14 +52,26 @@ const midiBaseNote = 36
 // 921600 baud / 10 бит на байт (1 старт + 8 данных + 1 стоп) = 92 160 байт/сек
 const serialCapacityBps = float64(baudRate) / 10.0
 
+// midiEvent — событие MIDI из serial-потока
+type midiEvent struct {
+	noteOn bool
+	note   uint8
+	vel    uint8
+}
+
 var (
-	buttonValues  [numButtons]float64 // 0.0–1.0 (нормализованное, плавное)
-	peakValues    [numButtons]float64 // пиковые значения для falling peak indicator
-	peakHold      [numButtons]int     // счётчик тиков удержания пика
-	peakVelocity  [numButtons]float64 // текущая скорость падения (нарастает как гравитация)
-	buttonPressed [numButtons]bool    // текущее состояние Note ON для каждой кнопки
-	pipelines     [numButtons]*sensorflow.Pipeline
-	valueMutex    sync.RWMutex
+	buttonValues    [numButtons]float64 // 0.0–1.0 (нормализованное, плавное)
+	buttonIsPressed [numButtons]bool    // IsPressed из Kinematics (визуал и MIDI)
+	buttonVelocity  [numButtons]uint8   // последний velocity нажатия (0-127)
+	peakValues      [numButtons]float64 // пиковые значения для falling peak indicator
+	peakHold        [numButtons]int     // счётчик тиков удержания пика
+	peakVelocity    [numButtons]float64 // текущая скорость падения (нарастает как гравитация)
+	pipelines       [numButtons]*sensorflow.Pipeline
+	valueMutex      sync.RWMutex
+
+	// Очередь MIDI-событий из serial-потока (заполняется в parseBatchLine)
+	midiQueue   []midiEvent
+	midiQueueMu sync.Mutex
 
 	midiSend func(msg midi.Message) error // функция отправки MIDI
 	midiMu   sync.Mutex                   // защита midiSend
@@ -129,11 +141,16 @@ func sendMIDI(msg midi.Message) {
 func initPipelines() {
 	for i := 0; i < numButtons; i++ {
 		pipelines[i] = sensorflow.New(
-			//	blocks.MedianFilter(5), // убиваем одиночные спайки от датчиков Холла
 			blocks.Clamp(0, 16383),
 			blocks.Normalize(0, 16383),
-			blocks.DeadZone(0.1, 0.1),
-			blocks.Hysteresis(0.02), // убираем мелкий дребезг
+
+			blocks.DeadZone(0.05, 0.05),
+			blocks.Hysteresis(0.01), // убираем мелкий дребезг
+			blocks.Kinematics(blocks.KeyPhysics{
+				ActivationPoint: 0.45, // срабатывание ~45% хода
+				ResetPoint:      0.30, // отпускание ~30% (гистерезис)
+				VelocityStart:   0.05, // замер с 5% хода
+			}),
 		)
 	}
 }
@@ -155,25 +172,36 @@ func lerpColor(a, b color.RGBA, t float64) color.RGBA {
 }
 
 // Рисуем одну кнопку как вертикальный градиент-заполнение
-func drawButton(screen *ebiten.Image, col, row int, value, peak float64) {
+// pressed — кнопка активна (IsPressed из Kinematics), velocity — последний velocity (0-127)
+func drawButton(screen *ebiten.Image, col, row int, value, peak float64, pressed bool, velocity uint8) {
 	x := float32(marginLeft + col*(cellSize+cellPad))
 	// Инвертируем по вертикали: row=0 (кнопки 0-7) физически внизу → рисуем снизу
 	y := float32(marginTop + (gridSize-1-row)*(cellSize+cellPad))
 	w := float32(cellSize)
 	h := float32(cellSize)
 
-	// Цвета
-	bgColor := color.RGBA{22, 22, 38, 255}        // тёмный фон квадрата
-	colorLow := color.RGBA{25, 60, 130, 255}      // синий (слабое нажатие)
-	colorMid := color.RGBA{50, 150, 230, 255}     // голубой (среднее)
-	colorHigh := color.RGBA{130, 230, 255, 255}   // светло-голубой (сильное)
+	// Цвета заливки
+	bgColor := color.RGBA{22, 22, 38, 255}      // тёмный фон квадрата
+	colorLow := color.RGBA{25, 60, 130, 255}    // синий (слабое нажатие)
+	colorMid := color.RGBA{50, 150, 230, 255}   // голубой (среднее)
+	colorHigh := color.RGBA{130, 230, 255, 255} // светло-голубой (сильное)
+
+	// Цвета рамки
 	borderIdle := color.RGBA{45, 45, 75, 255}     // рамка в покое
-	borderActive := color.RGBA{80, 180, 255, 255} // рамка при нажатии
+	borderActive := color.RGBA{80, 180, 255, 255} // рамка при аналоговом нажатии
+	borderPressed := color.RGBA{60, 220, 80, 255} // зелёная рамка — MIDI Note ON активен
+	innerPressed := color.RGBA{20, 60, 25, 200}   // тёмно-зелёный фон вставки при Note ON
 
 	// Фон квадрата
 	vector.DrawFilledRect(screen, x, y, w, h, bgColor, true)
 
-	// Заполнение снизу вверх (процент нажатия), горизонтальными полосками — градиент
+	// Если Note ON активен — зелёный внутренний фон (тонкий слой поверх bg, под заливкой)
+	if pressed {
+		const inset = float32(3)
+		vector.DrawFilledRect(screen, x+inset, y+inset, w-inset*2, h-inset*2, innerPressed, true)
+	}
+
+	// Заполнение снизу вверх (аналоговый уровень давления), горизонтальными полосками — градиент
 	fillHeight := h * float32(value)
 	if fillHeight > h {
 		fillHeight = h
@@ -193,7 +221,7 @@ func drawButton(screen *ebiten.Image, col, row int, value, peak float64) {
 			} else {
 				stripColor = lerpColor(colorMid, colorHigh, (t-0.5)*2)
 			}
-			// Яркость зависит от общего value (чем сильнее нажато — тем ярче)
+			// Яркость зависит от общего value
 			brightness := 0.3 + value*0.7
 			stripColor.R = uint8(math.Min(255, float64(stripColor.R)*brightness))
 			stripColor.G = uint8(math.Min(255, float64(stripColor.G)*brightness))
@@ -211,37 +239,63 @@ func drawButton(screen *ebiten.Image, col, row int, value, peak float64) {
 		if peakY < y {
 			peakY = y
 		}
-		// Цвет линии: яркий белый с синеватым оттенком
 		peakLineColor := color.RGBA{220, 240, 255, 230}
 		vector.DrawFilledRect(screen, x+1, peakY, w-2, 3, peakLineColor, true)
 	}
 
 	// Рамка квадрата
-	borderColor := borderIdle
-	if value > 0.05 {
+	// Приоритет: Note ON (зелёная) > аналоговая активность (синяя) > idle (тёмная)
+	var borderColor color.RGBA
+	if pressed {
+		// Яркость зелёной рамки зависит от velocity: чем выше — тем ярче
+		velT := float64(velocity) / 127.0
+		dim := color.RGBA{30, 120, 40, 255}
+		borderColor = lerpColor(dim, borderPressed, velT)
+	} else if value > 0.05 {
 		borderColor = lerpColor(borderIdle, borderActive, math.Min(1.0, value*3))
+	} else {
+		borderColor = borderIdle
 	}
-	vector.StrokeRect(screen, x, y, w, h, 1.5, borderColor, true)
+	borderW := float32(1.5)
+	if pressed {
+		borderW = 3.0 // толще при активном Note ON — лучше видно
+	}
+	vector.StrokeRect(screen, x, y, w, h, borderW, borderColor, true)
 
-	// Номер кнопки (маленький текст в верхнем левом углу)
+	// Текст
 	if fontFaceSmall != nil {
 		idx := row*gridSize + col
 		label := fmt.Sprintf("%d", idx)
 		op := &text.DrawOptions{}
 		op.GeoM.Translate(float64(x)+3, float64(y)+1)
 		labelAlpha := uint8(60)
-		if value > 0.05 {
-			labelAlpha = 180
+		if value > 0.05 || pressed {
+			labelAlpha = 200
 		}
 		op.ColorScale.ScaleWithColor(color.RGBA{200, 200, 220, labelAlpha})
 		text.Draw(screen, label, fontFaceSmall, op)
 
-		// Процент нажатия (по центру внизу квадрата) если нажато
+		// Строка состояния внизу квадрата:
+		// Если нажата: "V:87" (velocity) + процент давления
+		// Если только аналог: процент давления
+		if pressed && velocity > 0 {
+			// Показываем velocity крупно по центру
+			velStr := fmt.Sprintf("V:%d", velocity)
+			op3 := &text.DrawOptions{}
+			op3.GeoM.Translate(float64(x)+float64(w)/2-14, float64(y)+float64(h)-28)
+			op3.ColorScale.ScaleWithColor(color.RGBA{100, 255, 120, 240})
+			text.Draw(screen, velStr, fontFaceSmall, op3)
+		}
+
 		if value > 0.02 {
 			pct := fmt.Sprintf("%d%%", int(math.Round(value*100)))
 			op2 := &text.DrawOptions{}
 			op2.GeoM.Translate(float64(x)+float64(w)/2-12, float64(y)+float64(h)-15)
-			op2.ColorScale.ScaleWithColor(color.RGBA{220, 240, 255, 220})
+			textColor := color.RGBA{220, 240, 255, 220}
+			if pressed {
+				textColor = color.RGBA{180, 255, 190, 230}
+			}
+			op2.ColorScale.ScaleWithColor(textColor)
 			text.Draw(screen, pct, fontFaceSmall, op2)
 		}
 	}
@@ -395,21 +449,10 @@ func (g *Game) Update() error {
 		statsMu.Unlock()
 	}
 
-	// Обновляем пики и MIDI события
+	// Обновляем peak hold — только визуальный эффект
 	valueMutex.Lock()
-
-	// Собираем MIDI события без отправки внутри лока
-	type midiEvent struct {
-		noteOn bool
-		note   uint8
-		vel    uint8
-	}
-	var events []midiEvent
-
 	for i := 0; i < numButtons; i++ {
 		val := buttonValues[i]
-
-		// Peak hold логика
 		if val >= peakValues[i] {
 			peakValues[i] = val
 			peakHold[i] = peakHoldTicks
@@ -426,27 +469,16 @@ func (g *Game) Update() error {
 				}
 			}
 		}
-
-		// MIDI Note ON/OFF логика
-		note := uint8(midiBaseNote + i)
-		if !buttonPressed[i] && val >= midiNoteThreshold {
-			// Новое нажатие → Note ON
-			vel := uint8(val * 127)
-			if vel < 1 {
-				vel = 1
-			}
-			buttonPressed[i] = true
-			events = append(events, midiEvent{noteOn: true, note: note, vel: vel})
-		} else if buttonPressed[i] && val < midiNoteThreshold {
-			// Отпускание → Note OFF
-			buttonPressed[i] = false
-			events = append(events, midiEvent{noteOn: false, note: note, vel: 0})
-		}
 	}
 	valueMutex.Unlock()
 
-	// Отправляем MIDI события вне мьютекса
-	for _, e := range events {
+	// Дренируем очередь MIDI-событий, накопленных в parseBatchLine
+	midiQueueMu.Lock()
+	pending := midiQueue
+	midiQueue = nil
+	midiQueueMu.Unlock()
+
+	for _, e := range pending {
 		if e.noteOn {
 			sendMIDI(midi.NoteOn(0, e.note, e.vel))
 		} else {
@@ -462,8 +494,12 @@ func (g *Game) Draw(screen *ebiten.Image) {
 	valueMutex.RLock()
 	var vals [numButtons]float64
 	var peaks [numButtons]float64
+	var pressed [numButtons]bool
+	var vels [numButtons]uint8
 	copy(vals[:], buttonValues[:])
 	copy(peaks[:], peakValues[:])
+	copy(pressed[:], buttonIsPressed[:])
+	copy(vels[:], buttonVelocity[:])
 	valueMutex.RUnlock()
 
 	// Фон
@@ -476,7 +512,7 @@ func (g *Game) Draw(screen *ebiten.Image) {
 	for row := 0; row < gridSize; row++ {
 		for col := 0; col < gridSize; col++ {
 			idx := row*gridSize + col
-			drawButton(screen, col, row, vals[idx], peaks[idx])
+			drawButton(screen, col, row, vals[idx], peaks[idx], pressed[idx], vels[idx])
 		}
 	}
 }
@@ -561,6 +597,28 @@ func parseBatchLine(line string) {
 
 		state := pipelines[globalIndex].Process(val)
 		buttonValues[globalIndex] = state.Value
+		buttonIsPressed[globalIndex] = state.IsPressed
+
+		note := uint8(midiBaseNote + globalIndex)
+
+		if state.JustPressed {
+			vel := uint8(state.Velocity * 127)
+			if vel < 1 {
+				vel = 1
+			}
+			buttonVelocity[globalIndex] = vel
+			// Добавляем Note ON в очередь (без захвата midiQueueMu — он отдельный)
+			ev := midiEvent{noteOn: true, note: note, vel: vel}
+			midiQueueMu.Lock()
+			midiQueue = append(midiQueue, ev)
+			midiQueueMu.Unlock()
+		} else if state.JustReleased {
+			ev := midiEvent{noteOn: false, note: note, vel: 0}
+			midiQueueMu.Lock()
+			midiQueue = append(midiQueue, ev)
+			midiQueueMu.Unlock()
+		}
+
 		evtCount++
 	}
 
